@@ -154,7 +154,10 @@ def resolve_extra_features(predictor_params: Optional[Dict] = None) -> tuple:
         raise ValueError(f"predictor JSON sharpness_norm has {len(norm['mean'])} entries "
                          f"for {len(names)} sharpness_features")
     return names, {"mean": [float(v) for v in norm["mean"]],
-                   "std": [float(v) for v in norm["std"]]}
+                   "std": [float(v) for v in norm["std"]],
+                   # optional: L_E standardised with the search's own statistics
+                   # (see NAP2Predictor.finalize_batch)
+                   **{k: norm[k] for k in ("search_stats", "source_first") if k in norm}}
 
 
 class NAP2Predictor:
@@ -200,6 +203,20 @@ class NAP2Predictor:
                 raise ValueError("extra_features requires extra_norm with one mean/std per feature")
             self._extra_mean = torch.tensor(extra_norm["mean"], dtype=torch.float64)
             self._extra_std = torch.tensor(extra_norm["std"], dtype=torch.float64)
+        # Search-statistics mode (sharpness_norm["search_stats"] = "init" | "run"):
+        # no stored statistics of the target dataset. score() only queues the
+        # arch; finalize_batch() standardises L_E with the mean / std of the
+        # archs this search has trained ("init": the first batch = the initial
+        # population, frozen; "run": every arch so far), maps it to the source
+        # statistics of the same windows (sharpness_norm["source_first"]) and
+        # then applies the norm the predictor was trained with.
+        self._search_stats = (extra_norm or {}).get("search_stats")
+        if self._search_stats:
+            if self._search_stats not in ("init", "run") or self._extra_features != ["L_E"]:
+                raise ValueError("search_stats must be 'init' or 'run' on a predictor with the single extra feature L_E")
+            self._source_first = extra_norm["source_first"]      # {"steps": k, "mean": m, "std": s}
+            self._train_norm = (float(extra_norm["mean"][0]), float(extra_norm["std"][0]))
+            self._seen_le, self._pending = [], []
         self._ae_weights = ae_weights if ae_weights is not None else FeatureMapAutoEncoder()
         self._ae_gradients = ae_gradients if ae_gradients is not None else FeatureMapAutoEncoder()
         self._lstm = lstm if lstm is not None else LSTMPredictor()
@@ -315,9 +332,42 @@ class NAP2Predictor:
         Returns:
             Predicted accuracy as a float in [0, 1].
         """
+        if self._search_stats:
+            # Deferred: the score comes from finalize_batch() (NaN marks it).
+            if max_steps or steps != self._source_first["steps"]:
+                raise ValueError("search_stats needs steps == source_first['steps'] and no padding")
+            weight_maps, gradient_maps, extra = self.collect_maps(
+                model, dataloader, steps, training_config, return_extra=True, hessian=False)
+            self._pending.append((self._encode_maps(weight_maps, gradient_maps),
+                                  [float(e["L_E"]) for e in extra]))
+            return float("nan")
         embeddings = self.get_embeddings(model, dataloader, steps, training_config,
                                          max_steps=max_steps)
         return self._lstm.predict(embeddings)
+
+    def finalize_batch(self) -> list:
+        """Scores of the archs queued by ``score()`` since the last call, in order
+        (search-statistics mode only; see ``__init__``)."""
+        if not self._pending:
+            return []
+        if self._search_stats == "run" or not self._seen_le:
+            self._seen_le += [le for _, le in self._pending]
+            t = np.array(self._seen_le, dtype=np.float64)
+            m_t, s_t = float(t.mean()), max(float(t.std()), 1e-8)
+            m_s, s_s = float(self._source_first["mean"]), float(self._source_first["std"])
+            mu, sigma = self._train_norm
+            # ((L - m_t) / s_t * s_s + m_s - mu) / sigma  ==  (L - mean) / std
+            self._extra_std = torch.tensor([s_t * sigma / s_s], dtype=torch.float64)
+            self._extra_mean = torch.tensor([m_t - (m_s - mu) * s_t / s_s], dtype=torch.float64)
+            logging.info("nap2 search_stats=%s: L_E of %d archs mean=%.4f std=%.4f -> norm mean=%.4f std=%.4f",
+                         self._search_stats, len(t), m_t, s_t,
+                         float(self._extra_mean[0]), float(self._extra_std[0]))
+        scores = []
+        for emb, le in self._pending:
+            x = (torch.tensor(le, dtype=torch.float64).unsqueeze(1) - self._extra_mean) / self._extra_std
+            scores.append(float(self._lstm.predict(torch.cat([emb, x.to(emb.dtype)], dim=1))))
+        self._pending = []
+        return scores
 
     def score_batch(
         self,

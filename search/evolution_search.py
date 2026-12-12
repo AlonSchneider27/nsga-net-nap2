@@ -229,62 +229,14 @@ class NAS(Problem):
     def _evaluate(self, x, out, *args, **kwargs):
 
         objs = np.full((x.shape[0], self.n_obj), np.nan)
+        # nap2 search-statistics mode (predictor JSON sharpness_norm.search_stats):
+        # the scores of a batch exist only after the whole batch is trained
+        # (NAP2Predictor.finalize_batch), so its archs are finished after the loop.
+        deferred = bool(getattr(self._predictor, '_search_stats', None))
+        waiting, waiting_perf = [], {}
 
-        for i in range(x.shape[0]):
-            arch_id = self._n_evaluated + 1
-            print('\n')
-            logging.info('Network id = {}'.format(arch_id))
-
-            # call back-propagation training
-            if self._search_space == 'micro':
-                genome = micro_encoding.convert(x[i, :])
-            elif self._search_space == 'macro':
-                genome = macro_encoding.convert(x[i, :])
-            elif self._search_space == 'nb201':
-                genome = nb201_encoding.convert(x[i, :])
-            cache_key = str(genome)
-            cached = self._perf_cache.get(cache_key)
-            if cached is not None:
-                performance = cached
-                # Re-log the scrapeable per-arch lines so this arch_id still
-                # appears fully in summary.json.
-                logging.info('arch %d: cache hit (genome already evaluated)', arch_id)
-                logging.info("Architecture = %s", performance['genotype'])
-                logging.info("param size = %fMB", performance['params'])
-                logging.info('flops = %f', performance['flops'])
-            else:
-                performance = train_search.main(genome=genome,
-                                                search_space=self._search_space,
-                                                init_channels=self._init_channels,
-                                                layers=self._layers, cutout=False,
-                                                epochs=self._epochs,
-                                                save='arch_{}'.format(arch_id),
-                                                expr_root=self._save_dir,
-                                                predictor=self._predictor,
-                                                dataset=self._dataset,
-                                                data=self._data,
-                                                nap2_steps=self._nap2_steps,
-                                                nap2_max_steps=self._nap2_max_steps,
-                                                fitness_scorers=self._fitness_scorers,
-                                                nap2_steps_list=self._nap2_steps_list,
-                                                lc_cadence=self._lc_cadence,
-                                                lc_epoch_cap=self._lc_epoch_cap,
-                                                skip_valid=self._nap2_lookup is not None
-                                                and self._epochs == 0)
-                if self._nap2_lookup is not None:
-                    # Lookup mode: the nap2 score is read from the table by
-                    # arch string (nb201 only); a missing arch stays None and
-                    # gets the objective penalty like a failed live query.
-                    arch_str = nb201_encoding.decode(genome).arch_str
-                    _lut = self._nap2_lookup.get(arch_str)
-                    _val = float(_lut) if _lut is not None else None
-                    if self._lookup_method == 'nap2':
-                        performance['pred_acc'] = _val
-                    fs = dict(performance.get('fitness_scores') or {})
-                    fs[self._lookup_method] = _val
-                    performance['fitness_scores'] = fs
-                    logging.info('%s score = %s (lookup table)', self._lookup_method,
-                                 'n/a' if _lut is None else '%.6f' % _lut)
+        def finish(i, arch_id, cache_key, performance, fresh):
+            if fresh:
                 # Guided mode: don't cache a result whose guiding score
                 # failed — caching it would turn a transient failure (OOM,
                 # predictor exception) into a permanent penalty against that
@@ -324,7 +276,87 @@ class NAS(Problem):
                 if pairs:
                     logging.info('arch %d fitness: %s', arch_id, pairs)
 
+        for i in range(x.shape[0]):
+            arch_id = self._n_evaluated + 1
+            print('\n')
+            logging.info('Network id = {}'.format(arch_id))
+
+            # call back-propagation training
+            if self._search_space == 'micro':
+                genome = micro_encoding.convert(x[i, :])
+            elif self._search_space == 'macro':
+                genome = macro_encoding.convert(x[i, :])
+            elif self._search_space == 'nb201':
+                genome = nb201_encoding.convert(x[i, :])
+            cache_key = str(genome)
+            cached = self._perf_cache.get(cache_key)
+            fresh = cached is None
+            if cached is not None:
+                performance = cached
+                # Re-log the scrapeable per-arch lines so this arch_id still
+                # appears fully in summary.json.
+                logging.info('arch %d: cache hit (genome already evaluated)', arch_id)
+                logging.info("Architecture = %s", performance['genotype'])
+                logging.info("param size = %fMB", performance['params'])
+                logging.info('flops = %f', performance['flops'])
+            elif cache_key in waiting_perf:
+                performance = waiting_perf[cache_key]   # same genome earlier in this batch
+            else:
+                performance = train_search.main(genome=genome,
+                                                search_space=self._search_space,
+                                                init_channels=self._init_channels,
+                                                layers=self._layers, cutout=False,
+                                                epochs=self._epochs,
+                                                save='arch_{}'.format(arch_id),
+                                                expr_root=self._save_dir,
+                                                predictor=self._predictor,
+                                                dataset=self._dataset,
+                                                data=self._data,
+                                                nap2_steps=self._nap2_steps,
+                                                nap2_max_steps=self._nap2_max_steps,
+                                                fitness_scorers=self._fitness_scorers,
+                                                nap2_steps_list=self._nap2_steps_list,
+                                                lc_cadence=self._lc_cadence,
+                                                lc_epoch_cap=self._lc_epoch_cap,
+                                                skip_valid=self._nap2_lookup is not None
+                                                and self._epochs == 0)
+                if self._nap2_lookup is not None:
+                    # Lookup mode: the nap2 score is read from the table by
+                    # arch string (nb201 only); a missing arch stays None and
+                    # gets the objective penalty like a failed live query.
+                    arch_str = nb201_encoding.decode(genome).arch_str
+                    _lut = self._nap2_lookup.get(arch_str)
+                    _val = float(_lut) if _lut is not None else None
+                    if self._lookup_method == 'nap2':
+                        performance['pred_acc'] = _val
+                    fs = dict(performance.get('fitness_scores') or {})
+                    fs[self._lookup_method] = _val
+                    performance['fitness_scores'] = fs
+                    logging.info('%s score = %s (lookup table)', self._lookup_method,
+                                 'n/a' if _lut is None else '%.6f' % _lut)
+                if deferred:
+                    waiting_perf[cache_key] = performance
+
+            if deferred and fresh:
+                waiting.append((i, arch_id, cache_key, performance))
+            else:
+                finish(i, arch_id, cache_key, performance, fresh)
+
             self._n_evaluated += 1
+
+        if waiting:
+            scores = iter(self._predictor.finalize_batch())
+            for performance in waiting_perf.values():
+                # NaN = queued by NAP2Predictor.score(); None = the nap2 query failed
+                if performance.get('pred_acc') is not None:
+                    performance['pred_acc'] = next(scores)
+            for i, arch_id, cache_key, performance in waiting:
+                # the scrapeable per-arch lines again, right before the summary line
+                logging.info('Network id = {}'.format(arch_id))
+                logging.info("Architecture = %s", performance['genotype'])
+                logging.info("param size = %fMB", performance['params'])
+                logging.info('flops = %f', performance['flops'])
+                finish(i, arch_id, cache_key, performance, True)
 
         out["F"] = objs
         # if your NAS problem has constraints, use the following line to set constraints
