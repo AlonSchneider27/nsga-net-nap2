@@ -164,7 +164,9 @@ def _load_npy_split(root: str, train: bool):
     Mirrors the format nap2 reads (nap2/training/train_snapshots_nb201.py:
     load_dataset). Robust to the image array being stored flat ((N, 768)),
     channel-first ((N, 3, 16, 16)), or channel-last ((N, 16, 16, 3)), and to
-    float ([0, 1] or [0, 255]) vs uint8 pixels.
+    float ([0, 1] or [0, 255]) vs uint8 pixels. Float images with negative
+    values (mean-subtracted / normalized files) are rejected: converting them
+    to uint8 would silently set every negative value to 0.
 
     Returns:
         data:   ndarray (N, 16, 16, 3) uint8 (HWC, for PIL.Image.fromarray)
@@ -180,6 +182,11 @@ def _load_npy_split(root: str, train: bool):
     if x.ndim == 4 and x.shape[1] == 3 and x.shape[-1] != 3:
         x = x.transpose(0, 2, 3, 1)         # CHW -> HWC for PIL
     if np.issubdtype(x.dtype, np.floating):
+        if float(x.min()) < 0.0:
+            raise ValueError(
+                f'ImageNet16 images in {root} (x_{suffix}.npy) have negative values '
+                f'(min {float(x.min()):.3f}): they are mean-subtracted or normalized, '
+                'not raw pixels. Use raw images (uint8, or float in [0, 1] / [0, 255]).')
         if float(x.max()) <= 1.0 + 1e-6:    # floats in [0, 1] -> [0, 255]
             x = x * 255.0
         x = np.clip(x, 0, 255).round().astype(np.uint8)
