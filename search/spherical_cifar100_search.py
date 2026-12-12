@@ -29,7 +29,13 @@ class SphericalCIFAR100(data.Dataset):
         with gzip.open(path, 'rb') as f:
             d = pickle.load(f)
         x, y = d['train']['images'], np.asarray(d['train']['labels'], dtype=np.int64)
-        sl = slice(0, N_TRAIN) if train else slice(N_TRAIN, None)
+        if os.environ.get('SPH_SPLIT') == 'rotation_balanced':
+            # the file shares one random rotation per block of 500 consecutive images: take the first 400 of
+            # every block for train and the last 100 for validation, so both see all rotations (still 40k / 10k)
+            pos = np.arange(len(y)) % 500
+            sl = np.where(pos < 400 if train else pos >= 400)[0]
+        else:
+            sl = slice(0, N_TRAIN) if train else slice(N_TRAIN, None)
         # keep HWC uint8 so PIL-based torchvision transforms apply unchanged
         self._data = np.ascontiguousarray(np.transpose(x[sl], (0, 2, 3, 1)))
         self._labels = y[sl]
