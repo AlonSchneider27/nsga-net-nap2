@@ -26,6 +26,10 @@ from compare_guided_runs import random_baseline  # noqa: E402
 
 ARCH_RE = re.compile(r"arch_str='([^']+)'")
 RUN_RE = re.compile(r'search-(?P<tgt>c10|c100|in16)_nap2lut31_pred-(?P<pred>c10|c100|in16)_s(?P<step>\d+)_e0_seed(?P<seed>\d+)-')
+# baselines through the same lookup path: LC methods at epoch budgets, zero-cost proxies budget-free
+BASE_RE = re.compile(r'search-(?P<tgt>c10|c100|in16)_(?P<method>sotl_e|sotl|early_stop|lce_m|lc_pfn|synflow|grad_norm|snip)lut(?:_e(?P<epoch>\d+))?_seed(?P<seed>\d+)-')
+LC_METHODS = ['sotl', 'sotl_e', 'early_stop', 'lce_m', 'lc_pfn']
+ZC_METHODS = ['synflow', 'grad_norm', 'snip']
 MB_PER_EPOCH = {'c10': 157, 'c100': 157, 'in16': 593}
 INTERVAL = 75
 CAPMAX = {'c10': 200.0, 'c100': 200.0, 'in16': 50.0}
@@ -116,19 +120,24 @@ def main():
     space = {ds: {'kt_gt_flops': kt([v['flop'] for v in gt_all.values()], [GT[ds][a] for a in gt_all]),
                   'kt_gt_params': kt([v['params'] for v in gt_all.values()], [GT[ds][a] for a in gt_all])} for ds in KEY}
 
-    runs = []
+    runs, base_runs = [], []
     for seed in seeds:
         for d in sorted(glob.glob(os.path.join(args.root, f'seed_{seed}', '*', '*', 'search-*'))):
-            m = RUN_RE.search(os.path.basename(d))
-            if not m or not os.path.exists(os.path.join(d, 'summary.json')):
+            if not os.path.exists(os.path.join(d, 'summary.json')):
                 continue
-            tgt, pred, step = m['tgt'], m['pred'], int(m['step'])
-            r = size_metrics(analyse(d, tgt, pred, GT[tgt]), d, tgt, GT[tgt])
-            for k in KS:
-                r[f'oracle@{k}'] = r.get(f'oracle@{k}', float('nan'))
-            r.update({'seed': seed, 'step': step, 'pred': pred, 'tgt': tgt})
-            runs.append(r)
-    print(f'{len(runs)} runs parsed')
+            m = RUN_RE.search(os.path.basename(d)); b = BASE_RE.search(os.path.basename(d))
+            if m:
+                tgt, pred, step = m['tgt'], m['pred'], int(m['step'])
+                r = size_metrics(analyse(d, tgt, pred, GT[tgt]), d, tgt, GT[tgt])
+                r.update({'seed': seed, 'step': step, 'pred': pred, 'tgt': tgt})
+                runs.append(r)
+            elif b:
+                tgt, method = b['tgt'], b['method']; epoch = int(b['epoch']) if b['epoch'] else 0
+                r = size_metrics(analyse(d, tgt, tgt, GT[tgt]), d, tgt, GT[tgt])
+                r.update({'seed': seed, 'epoch': epoch, 'method': method, 'tgt': tgt,
+                          'budget_mb': epoch * MB_PER_EPOCH[tgt]})
+                base_runs.append(r)
+    print(f'{len(runs)} nap2 runs, {len(base_runs)} baseline runs parsed')
     with open(os.path.join(args.out, 'guided_lut_runs.csv'), 'w', newline='') as f:
         w = csv.writer(f); w.writerow(['tgt', 'pred', 'step', 'seed'] + METRICS)
         for r in sorted(runs, key=lambda r: (r['tgt'], r['pred'], r['step'], r['seed'])):
@@ -149,6 +158,30 @@ def main():
                         cell[c]['mean'].append(mu); cell[c]['std'].append(sd); cell[c]['n'].append(int(len(v)))
                         row += [mu, sd]
                     w.writerow(row)
+
+    BASE = {}  # tgt -> method -> {'epochs': [...], 'budget_mb': [...], metric: {'mean': [...], 'std': [...]}}
+    with open(os.path.join(args.out, 'guided_lut_baseline_runs.csv'), 'w', newline='') as f:
+        w = csv.writer(f); w.writerow(['tgt', 'method', 'epoch', 'budget_mb', 'seed'] + METRICS)
+        for r in sorted(base_runs, key=lambda r: (r['tgt'], r['method'], r['epoch'], r['seed'])):
+            w.writerow([r['tgt'], r['method'], r['epoch'], r['budget_mb'], r['seed']] + [r.get(c, float('nan')) for c in METRICS])
+    with open(os.path.join(args.out, 'guided_lut_baseline_aggregate.csv'), 'w', newline='') as f:
+        w = csv.writer(f); w.writerow(['tgt', 'method', 'epoch', 'budget_mb', 'n_seeds'] + [f'{c}_{s}' for c in METRICS for s in ('mean', 'std')])
+        for tgt in KEY:
+            for method in LC_METHODS + ZC_METHODS:
+                rs_all = [r for r in base_runs if r['tgt'] == tgt and r['method'] == method]
+                if not rs_all:
+                    continue
+                epochs = sorted({r['epoch'] for r in rs_all})
+                cell = {'epochs': epochs, 'budget_mb': [e * MB_PER_EPOCH[tgt] for e in epochs]}
+                cell.update({c: {'mean': [], 'std': []} for c in METRICS})
+                for e in epochs:
+                    rs = [r for r in rs_all if r['epoch'] == e]; row = [tgt, method, e, e * MB_PER_EPOCH[tgt], len(rs)]
+                    for c in METRICS:
+                        v = np.array([r.get(c, float('nan')) for r in rs], dtype=float); v = v[~np.isnan(v)]
+                        mu = float(v.mean()) if len(v) else None; sd = float(v.std()) if len(v) else None
+                        cell[c]['mean'].append(mu); cell[c]['std'].append(sd); row += [mu, sd]
+                    w.writerow(row)
+                BASE.setdefault(tgt, {})[method] = cell
 
     # ---- findings (numbers only from AGG) ----
     def m(tgt, pred, c, step):
@@ -176,7 +209,23 @@ def main():
                  f"HV ratio {m(tgt, tgt, 'hv_ratio', 1):.2f} → {m(tgt, tgt, 'hv_ratio', 31):.2f}, front size {m(tgt, tgt, 'front_n', 31):.1f}; "
                  f"capped pick (half cap) {m(tgt, tgt, 'pick_caph', 1):.2f} → {m(tgt, tgt, 'pick_caph', 31):.2f} vs capped oracle {m(tgt, tgt, 'oracle_caph', 31):.2f}.")
 
-    D = {'agg': AGG, 'rb': {ds: rb[ds]['mean_best'] for ds in KEY}, 'opt': opt, 'space': space, 'name': NAME,
+    for tgt in KEY:
+        if tgt not in BASE:
+            continue
+        parts = []
+        for method, cell in BASE[tgt].items():
+            p10 = [v for v in cell['pick@10']['mean'] if v is not None]
+            if not p10:
+                continue
+            if method in ZC_METHODS:
+                parts.append(f"{method} {p10[0]:.2f} (budget-free)")
+            else:
+                ib = int(np.argmax(p10)); e = cell['epochs'][ib]; mb = cell['budget_mb'][ib]
+                k = max(1, min(31, round(mb / INTERVAL)))
+                parts.append(f"{method} best {p10[ib]:.2f} at epoch {e} (= {mb} mb; nap2 at the same budget, step {k}: {m(tgt, tgt, 'pick@10', k):.2f})")
+        F.append(f"<b>{NAME[tgt]} baselines (lookup, same GA)</b>: pick@10 — " + '; '.join(parts) + '.')
+
+    D = {'agg': AGG, 'base': BASE, 'rb': {ds: rb[ds]['mean_best'] for ds in KEY}, 'opt': opt, 'space': space, 'name': NAME,
          'mbpe': MB_PER_EPOCH, 'interval': INTERVAL, 'seeds': seeds, 'n_runs': len(runs), 'findings': F}
     html = HTML.replace('__DATA__', json.dumps(D))
     out = os.path.join(args.out, 'guided_lut_aggregate.html')
@@ -200,6 +249,14 @@ td:first-child{text-align:left}select,label{font-size:13px}.best{font-weight:bol
 <p class="note">Lines = mean over seeds, bands = ±1 std. Dashed grey = oracle@20 (true best 20 among visited), dotted = random-620 baseline (mean best GT of 620 random archs: compare with pick@1), thin top line = whole-space optimum. x = snapshot step (75 mini-batches each); hover shows epochs.</p>
 <label>band metric: <select id="selk"><option value="pick@10" selected>pick@10</option><option value="pick@1">pick@1</option><option value="pick@5">pick@5</option><option value="pick@20">pick@20</option></select></label>
 <div class="row" id="sec1"></div>
+<h2>1b. All methods on one training-budget axis (lookup runs, same GA)</h2>
+<p class="note">x = training budget per architecture in mini-batches of 256. nap2 (in-dataset predictor) sits at 75·k; an epoch-based method at epoch e sits at e·157 (CIFAR) or e·593 (IN16) — the methods themselves are unchanged, only the axis is shared. Zero-cost proxies are budget-free and drawn as flat lines. Bands = ±1 std over seeds. Hover shows the budget in epochs of that dataset.</p>
+<label>metric: <select id="selb"><option value="pick@10" selected>pick@10</option><option value="pick@1">pick@1</option><option value="pick@5">pick@5</option><option value="pick@20">pick@20</option><option value="best_visited">best_visited</option><option value="fid_kt">fidelity KT</option><option value="fid_kt_top10">KT top-10%</option><option value="kt_score_flops">KT(score, FLOPs)</option><option value="top20_flops">top-20 FLOPs</option><option value="top20_params">top-20 params</option><option value="front_regret">front regret</option><option value="hv_ratio">HV ratio</option><option value="unique_ratio">unique ratio</option></select></label>
+<label>x axis: <select id="selbx"><option value="mb" selected>mini-batches</option><option value="ep">epochs</option></select></label>
+<div class="row" id="sec1b"></div>
+<h2>1c. Equal-budget table: nap2 vs each epoch-based method at the same number of mini-batches</h2>
+<p class="note">For each epoch budget e of the LC methods, nap2 is read at the step closest to the same mini-batch count (k = round(e·mb/epoch / 75), capped at 31). Values = pick@10 mean over seeds (nap2 / method); bold = better of the pair. Zero-cost proxies listed once (budget-free).</p>
+<div id="tbl1c"></div>
 <h2>2. Cross-dataset: which predictor to use for a target, by budget</h2>
 <label>metric: <select id="selx"><option value="pick@10" selected>pick@10</option><option value="pick@1">pick@1</option><option value="pick@5">pick@5</option><option value="pick@20">pick@20</option><option value="fid_kt">fidelity KT</option><option value="fid_kt_top10">KT top-10%</option></select></label>
 <div class="row" id="sec2"></div>
@@ -245,6 +302,26 @@ function sec1(){const k=document.getElementById('selk').value;document.getElemen
  T.forEach(t=>{const tr=[...band(t,t,k,COL[t],k)];['pick@1','pick@5','pick@10','pick@20'].filter(x=>x!==k).forEach((x,i)=>tr.push({x:STEPS,y:g(t,t,x,'mean'),name:x,mode:'lines',line:{color:COL[t],width:1,dash:['dot','dashdot','longdash'][i]},opacity:.6}));
   tr.push({x:STEPS,y:g(t,t,'oracle@20','mean'),name:'oracle@20',mode:'lines',line:{color:'#888',dash:'dash'}});tr.push({x:STEPS,y:STEPS.map(_=>D.rb[t]),name:'random-620 mean best (vs pick@1)',mode:'lines',line:{color:'#aaa',dash:'dot'}});tr.push({x:STEPS,y:STEPS.map(_=>D.opt[t]),name:'optimum',mode:'lines',line:{color:'#ccc',width:1}});
   Plotly.newPlot(div('sec1','s1'+t),tr,L(D.name[t]+' — in-dataset predictor','ground truth (%)'),{responsive:true,displayModeBar:false});});}
+const BCOL={sotl:'#2ca02c',sotl_e:'#17becf',early_stop:'#9467bd',lce_m:'#8c564b',lc_pfn:'#e377c2',synflow:'#7f7f7f',grad_norm:'#bcbd22',snip:'#ff9896'};
+function sec1b(){const c=document.getElementById('selb').value,ax=document.getElementById('selbx').value;document.getElementById('sec1b').innerHTML='';
+ T.forEach(t=>{const xs=s=>ax==='mb'?s:s/D.mbpe[t];const tr=[];const mu=g(t,t,c,'mean'),sd=g(t,t,c,'std');const nx=STEPS.map(s=>xs(s*D.interval));
+  tr.push({x:nx,y:mu,name:'nap2 (in-dataset)',mode:'lines+markers',marker:{size:4},line:{color:COL[t]},text:STEPS.map(s=>'step '+s+' = '+(s*D.interval/D.mbpe[t]).toFixed(2)+' ep'),hovertemplate:'%{text}: %{y:.3f}<extra>nap2</extra>'});
+  if(sd&&sd[0]!=null)tr.push({x:[...nx,...nx.slice().reverse()],y:[...mu.map((v,i)=>v+sd[i]),...mu.map((v,i)=>v-sd[i]).reverse()],fill:'toself',fillcolor:COL[t]+'22',line:{color:'transparent'},hoverinfo:'skip',showlegend:false});
+  const B=(D.base[t]||{});let xmax=Math.max(...nx);Object.keys(B).forEach(mth=>{const cell=B[mth],ym=cell[c].mean,ys=cell[c].std;if(!ym||ym.every(v=>v==null))return;
+   if(cell.epochs.length===1&&cell.epochs[0]===0){tr.push({x:[0,xmax],y:[ym[0],ym[0]],name:mth+' (budget-free)',mode:'lines',line:{color:BCOL[mth],dash:'dot',width:1.5},hovertemplate:mth+': %{y:.3f}<extra></extra>'});return;}
+   const bx=cell.budget_mb.map(v=>xs(v));xmax=Math.max(xmax,...bx);
+   tr.push({x:bx,y:ym,name:mth,mode:'lines+markers',marker:{size:5,symbol:'square'},line:{color:BCOL[mth],dash:'dash'},text:cell.epochs.map(e=>'epoch '+e),hovertemplate:'%{text}: %{y:.3f}<extra>'+mth+'</extra>'});
+   if(ys&&ys[0]!=null)tr.push({x:[...bx,...bx.slice().reverse()],y:[...ym.map((v,i)=>v+ys[i]),...ym.map((v,i)=>v-ys[i]).reverse()],fill:'toself',fillcolor:BCOL[mth]+'22',line:{color:'transparent'},hoverinfo:'skip',showlegend:false});});
+  if(c.startsWith('pick')||c==='best_visited'){tr.push({x:[0,xmax],y:[D.rb[t],D.rb[t]],name:'random-620 mean best (vs pick@1)',mode:'lines',line:{color:'#aaa',dash:'dot'}});}
+  const l=L(D.name[t]+' — '+c+' vs budget',c);l.xaxis={title:ax==='mb'?'training budget (mini-batches of 256)':'training budget (epochs of '+D.name[t]+')'};l.legend={font:{size:9},orientation:'h',y:-0.3};
+  const d=div('sec1b','s1b'+t);d.style.height='400px';Plotly.newPlot(d,tr,l,{responsive:true,displayModeBar:false});});}
+function tbl1c(){let h='';T.forEach(t=>{const B=D.base[t]||{};const lc=Object.keys(B).filter(m=>!(B[m].epochs.length===1&&B[m].epochs[0]===0));if(!lc.length)return;
+ const eps=[...new Set(lc.flatMap(m=>B[m].epochs))].sort((a,b)=>a-b);
+ h+='<h3 style="font-size:13px;margin:10px 0 4px">'+D.name[t]+' (epoch = '+D.mbpe[t]+' mb)</h3><table><tr><th>epoch</th><th>mb</th><th>nap2 step</th><th>nap2</th>'+lc.map(m=>'<th>'+m+'</th>').join('')+'</tr>';
+ eps.forEach(e=>{const mb=e*D.mbpe[t],k=Math.max(1,Math.min(31,Math.round(mb/D.interval)));const nv=g(t,t,'pick@10','mean')[k-1];
+  h+='<tr><td>'+e+'</td><td>'+mb+'</td><td>'+k+(mb/D.interval>31?' (capped)':'')+'</td><td>'+nv.toFixed(2)+'</td>'+lc.map(m=>{const i=B[m].epochs.indexOf(e);const v=i<0?null:B[m]['pick@10'].mean[i];return '<td'+(v!=null&&v>nv?' class="best"':'')+'>'+(v==null?'n/a':v.toFixed(2))+'</td>';}).join('')+'</tr>';});
+ h+='</table>';const zc=Object.keys(B).filter(m=>B[m].epochs.length===1&&B[m].epochs[0]===0);if(zc.length)h+='<p class="note">budget-free: '+zc.map(m=>m+' '+B[m]['pick@10'].mean[0].toFixed(2)).join(', ')+'; nap2 step 1 '+g(t,t,'pick@10','mean')[0].toFixed(2)+'</p>';});
+ document.getElementById('tbl1c').innerHTML=h||'<p class="note">no baseline runs found</p>';}
 function sec2(){const c=document.getElementById('selx').value;document.getElementById('sec2').innerHTML='';
  T.forEach(t=>{const tr=[];T.forEach(p=>tr.push(...band(t,p,c,COL[p],p+' predictor'+(p===t?' (in-dataset)':''),p===t?'solid':'dash')));
   if(c.startsWith('pick')){tr.push({x:STEPS,y:STEPS.map(_=>D.rb[t]),name:'random-620 mean best (vs pick@1)',mode:'lines',line:{color:'#aaa',dash:'dot'}});}
@@ -267,8 +344,8 @@ const ss=document.getElementById('selstep');STEPS.forEach(s=>{const o=document.c
 function tbl(){const s=+ss.value,tf=document.getElementById('seltgt').value;let h='<table><tr><th>target</th><th>predictor</th>'+TC.map(c=>'<th>'+c+'</th>').join('')+'</tr>';
  T.filter(t=>tf==='all'||t===tf).forEach(t=>T.forEach(p=>{h+='<tr><td>'+D.name[t]+'</td><td>'+p+(p===t?' (in)':'')+'</td>'+TC.map(c=>{const v=g(t,p,c,'mean')[s-1],sd=g(t,p,c,'std')[s-1];return '<td>'+(v==null?'n/a':(v.toFixed(c.startsWith('fid')||c.startsWith('kt')||c==='unique_ratio'||c==='hv_ratio'?3:2)+(sd!=null?' <span style="color:#999">±'+sd.toFixed(2)+'</span>':'')))+'</td>';}).join('')+'</tr>';}));
  document.getElementById('tbl').innerHTML=h+'</table>';}
-document.getElementById('selk').onchange=sec1;document.getElementById('selx').onchange=sec2;ss.onchange=tbl;document.getElementById('seltgt').onchange=tbl;
-sec1();sec2();sec3();sec4();sec5();tbl();
+document.getElementById('selk').onchange=sec1;document.getElementById('selx').onchange=sec2;ss.onchange=tbl;document.getElementById('seltgt').onchange=tbl;document.getElementById('selb').onchange=sec1b;document.getElementById('selbx').onchange=sec1b;
+sec1();sec1b();tbl1c();sec2();sec3();sec4();sec5();tbl();
 </script></body></html>'''
 
 
