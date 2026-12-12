@@ -62,7 +62,7 @@ parser.add_argument('--epochs', type=int, default=25, help='# of epochs to train
 parser.add_argument('--output_dir', type=str, default='.', help='parent directory under which the experiment folder is created')
 parser.add_argument('--use_nap2', action='store_true', help='collect nap2 predicted accuracy alongside training (log-only, does not affect GA objectives)')
 parser.add_argument('--dataset', type=str, default='cifar10',
-                    choices=['cifar10', 'cifar100', 'ImageNet16-120'],
+                    choices=['cifar10', 'cifar100', 'ImageNet16-120', 'spherical_cifar100'],
                     help='dataset for the search-phase proxy training')
 # nap2 checkpoint paths — each defaults to '' so we can detect whether the
 # user supplied them. They override the matching module-level NAP2_* constant.
@@ -438,8 +438,8 @@ def _load_nap2_predictor(paths):
     """
     import json
     from nap2 import NAP2Predictor
-    from nap2.predictor import (resolve_embedding_order, resolve_normalize,
-                                resolve_snapshot_interval)
+    from nap2.predictor import (resolve_embedding_order, resolve_extra_features,
+                                resolve_normalize, resolve_snapshot_interval)
     from nap2.autoencoder import FeatureMapAutoEncoder
     from nap2.lstm_predictor import LSTMPredictor
     from nap2.bigru_predictor import BiGRUDualPredictor
@@ -493,9 +493,17 @@ def _load_nap2_predictor(paths):
             "checkpoints). Models trained with the NAPv2 repo must NOT set this."
         )
 
+    # Predictors trained with --sharpness-features (F1-F4 / L_E ablation) get
+    # those scalars computed live at each snapshot and z-scored with the
+    # train stats stored in the JSON; plain predictors have none.
+    extra_features, extra_norm = resolve_extra_features(pred_params)
+    if extra_features:
+        logging.info('nap2 extra per-step features: %s', extra_features)
+
     return NAP2Predictor(ae_weights=ae_w, ae_gradients=ae_g, lstm=pred,
                          normalize=normalize, embedding_order=embedding_order,
-                         snapshot_interval=snapshot_interval)
+                         snapshot_interval=snapshot_interval,
+                         extra_features=extra_features, extra_norm=extra_norm)
 
 
 def main():

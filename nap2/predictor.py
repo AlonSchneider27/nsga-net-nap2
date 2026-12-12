@@ -18,6 +18,7 @@ from nap2.autoencoder import FeatureMapAutoEncoder
 from nap2.bigru_predictor import BiGRUDualPredictor
 from nap2.feature_maps import create_feature_map_sequence, log_normalize
 from nap2.lstm_predictor import LSTMPredictor
+from nap2.sharpness import compute_sharpness_features
 from nap2.snapshot_collector import SnapshotCollector
 from nap2.stats import extract_all_stats
 
@@ -117,6 +118,45 @@ def resolve_embedding_order(predictor_params: Optional[Dict] = None) -> tuple:
     return "wg", "default([weights, gradients], the NAPv2 repo order)"
 
 
+# Per-snapshot scalars train_lstm.py can concatenate to the 256-dim AE
+# embedding (--sharpness-features): F1-F4 from nap2.sharpness and L_E, the
+# sum of the mini-batch losses in the snapshot window (SoTL-E at step scale).
+# L_CA ("setup 4" of the L_E ablation, cum_arch in le_features.py) needs no
+# stored statistics: the mini-batch losses of the input snapshots are
+# standardised with their own mean / std, averaged per window and accumulated.
+EXTRA_FEATURES = ("F1", "F2", "F3", "F4", "L_E", "L_CA")
+LOSS_FEATURES = ("L_E", "L_CA")   # by-products of training: no Hessian pass
+
+
+def resolve_extra_features(predictor_params: Optional[Dict] = None) -> tuple:
+    """Return ``(feature_names, norm)`` for a predictor trained with extra features.
+
+    train_lstm.py records ``sharpness_features`` (names, in input order) and
+    ``sharpness_norm`` ({"mean": [...], "std": [...]}, the train-set z-score
+    it applied before padding) in the predictor JSON. A predictor without them
+    returns ``([], None)``. Names outside EXTRA_FEATURES or a norm whose
+    length does not match the names raise rather than guessing.
+    """
+    if not predictor_params or not predictor_params.get("sharpness_features"):
+        return [], None
+    if predictor_params.get("sharpness_only"):
+        raise ValueError("predictor JSON sharpness_only=true is not supported by the live path")
+    names = [str(n) for n in predictor_params["sharpness_features"]]
+    bad = [n for n in names if n not in EXTRA_FEATURES]
+    if bad:
+        raise ValueError(f"predictor JSON sharpness_features has unknown names {bad}; "
+                         f"expected a subset of {EXTRA_FEATURES}")
+    norm = predictor_params.get("sharpness_norm")
+    if norm is None:
+        raise ValueError("predictor JSON has sharpness_features but no sharpness_norm "
+                         "(train_lstm.py writes both)")
+    if len(norm["mean"]) != len(names) or len(norm["std"]) != len(names):
+        raise ValueError(f"predictor JSON sharpness_norm has {len(norm['mean'])} entries "
+                         f"for {len(names)} sharpness_features")
+    return names, {"mean": [float(v) for v in norm["mean"]],
+                   "std": [float(v) for v in norm["std"]]}
+
+
 class NAP2Predictor:
     """High-level orchestrator that ties the full NAP2 pipeline together.
 
@@ -132,6 +172,9 @@ class NAP2Predictor:
         lstm: Pre-trained LSTM predictor.
         normalize: Feature-map normalization the AEs were trained with.
         embedding_order: "wg" (default) or "gw", see EMBEDDING_ORDERS.
+        extra_features: names from EXTRA_FEATURES the predictor was trained
+            with (appended per step after the 256 AE dims); empty = none.
+        extra_norm: the train-set z-score for them, {"mean": [...], "std": [...]}.
     """
 
     def __init__(
@@ -142,10 +185,21 @@ class NAP2Predictor:
         normalize: str = "none",
         embedding_order: str = "wg",
         snapshot_interval: int = DEFAULT_TRAINING_CONFIG["snapshot_interval"],
+        extra_features: Optional[list] = None,
+        extra_norm: Optional[Dict] = None,
     ) -> None:
         if embedding_order not in EMBEDDING_ORDERS:
             raise ValueError(
                 f"embedding_order={embedding_order!r}; expected one of {EMBEDDING_ORDERS}")
+        self._extra_features = list(extra_features or [])
+        if self._extra_features:
+            bad = [n for n in self._extra_features if n not in EXTRA_FEATURES]
+            if bad:
+                raise ValueError(f"extra_features has unknown names {bad}")
+            if extra_norm is None or len(extra_norm["mean"]) != len(self._extra_features):
+                raise ValueError("extra_features requires extra_norm with one mean/std per feature")
+            self._extra_mean = torch.tensor(extra_norm["mean"], dtype=torch.float64)
+            self._extra_std = torch.tensor(extra_norm["std"], dtype=torch.float64)
         self._ae_weights = ae_weights if ae_weights is not None else FeatureMapAutoEncoder()
         self._ae_gradients = ae_gradients if ae_gradients is not None else FeatureMapAutoEncoder()
         self._lstm = lstm if lstm is not None else LSTMPredictor()
@@ -216,6 +270,10 @@ class NAP2Predictor:
         logging.info("nap2: embedding order=%s (from %s)", embedding_order, order_src)
         snapshot_interval, iv_src = resolve_snapshot_interval(pred_params)
         logging.info("nap2: snapshot interval=%d mb (from %s)", snapshot_interval, iv_src)
+        extra_features, extra_norm = resolve_extra_features(pred_params)
+        if extra_features:
+            logging.info("nap2: extra per-step features %s (z-scored with the predictor's train stats)",
+                         extra_features)
 
         model_path = str(base / "lstm" / "cp" / "model_state_cp" / "model.pt")
         params_path = str(predictor_params_path)
@@ -232,7 +290,8 @@ class NAP2Predictor:
         return cls(ae_weights=ae_weights, ae_gradients=ae_gradients,
                     lstm=predictor, normalize=normalize,
                     embedding_order=embedding_order,
-                    snapshot_interval=snapshot_interval)
+                    snapshot_interval=snapshot_interval,
+                    extra_features=extra_features, extra_norm=extra_norm)
 
     def score(
         self,
@@ -307,13 +366,21 @@ class NAP2Predictor:
                 GRU's last-hidden-state path.
 
         Returns:
-            Tensor of shape [max(steps, max_steps), 256] with concatenated
-            weight+gradient embeddings.
+            Tensor of shape [max(steps, max_steps), 256 + n_extra] with
+            concatenated weight+gradient embeddings (+ z-scored extra features).
         """
-        weight_maps, gradient_maps = self.collect_maps(
-            model, dataloader, steps, training_config)
-        # Encode feature maps
-        embeddings = self._encode_maps(weight_maps, gradient_maps)
+        if self._extra_features:
+            # L_E is a by-product of training; only F1-F4 need the Hessian pass.
+            weight_maps, gradient_maps, extra = self.collect_maps(
+                model, dataloader, steps, training_config, return_extra=True,
+                hessian=any(n not in LOSS_FEATURES for n in self._extra_features))
+        else:
+            weight_maps, gradient_maps = self.collect_maps(
+                model, dataloader, steps, training_config)
+            extra = None
+        # Encode feature maps (+ extra scalars), then pad below: same order as
+        # train_lstm.py, which z-scores before padding.
+        embeddings = self.attach_extra(self._encode_maps(weight_maps, gradient_maps), extra)
 
         # Zero-pad to the length the predictor was trained on (see docstring).
         if max_steps is not None and max_steps > embeddings.shape[0]:
@@ -331,6 +398,8 @@ class NAP2Predictor:
         dataloader: torch.utils.data.DataLoader,
         steps: int = 5,
         training_config: Optional[Dict] = None,
+        return_extra: bool = False,
+        hessian: bool = True,
     ):
         """Partially train ``model`` and return the raw feature-map sequences.
 
@@ -339,7 +408,11 @@ class NAP2Predictor:
         override it. Returns ``(weight_maps, gradient_maps)``, each of shape
         [steps, 65, 100, 12], un-normalized -- the AE-specific normalization
         is applied in ``_encode_maps``, so one collection can be encoded by
-        several predictors (different AEs) of the same cadence.
+        several predictors (different AEs) of the same cadence. With
+        ``return_extra`` a third element is added: the per-snapshot raw extra
+        features (list of dicts, one per step; see EXTRA_FEATURES), or
+        ``None`` when this predictor uses none. ``hessian=False`` skips the
+        F1-F4 computation and returns dicts with ``L_E`` only.
         """
         config = dict(DEFAULT_TRAINING_CONFIG)
         config["snapshot_interval"] = self.snapshot_interval
@@ -350,12 +423,38 @@ class NAP2Predictor:
         collector = SnapshotCollector(
             model, interval=interval, max_snapshots=steps,
         )
-        self._partial_train(model, dataloader, steps, interval, collector, config)
+        extra = self._partial_train(model, dataloader, steps, interval, collector, config,
+                                    want_extra=return_extra, hessian=hessian)
 
         weight_stats = extract_all_stats(collector.get_weight_snapshots())
         gradient_stats = extract_all_stats(collector.get_gradient_snapshots())
-        return (create_feature_map_sequence(weight_stats),
+        maps = (create_feature_map_sequence(weight_stats),
                 create_feature_map_sequence(gradient_stats))
+        return maps + (extra,) if return_extra else maps
+
+    def attach_extra(self, embeddings: torch.Tensor, extra) -> torch.Tensor:
+        """Append this predictor's z-scored extra features to ``embeddings``.
+
+        ``embeddings`` is the [steps, 256] output of ``encode_maps``; ``extra``
+        the per-step raw dicts from ``collect_maps(..., return_extra=True)``.
+        A predictor without extra features returns ``embeddings`` unchanged.
+        """
+        if not self._extra_features:
+            return embeddings
+        if extra is None or len(extra) != embeddings.shape[0]:
+            raise ValueError("attach_extra needs one raw feature dict per step "
+                             "(collect_maps(..., return_extra=True))")
+        cols = {n: [e[n] for e in extra] for n in self._extra_features if n != "L_CA"}
+        if "L_CA" in self._extra_features:
+            m = np.array([e["_loss_mean"] for e in extra])
+            mu = m.mean()
+            sd = max(float(np.sqrt(max(np.mean([e["_loss_sq"] for e in extra]) - mu * mu, 0.0))), 1e-8)
+            cols["L_CA"] = np.cumsum((m - mu) / sd).tolist()
+        x = torch.tensor([[cols[n][i] for n in self._extra_features] for i in range(len(extra))],
+                         dtype=torch.float64)
+        x = torch.nan_to_num(x)
+        x = (x - self._extra_mean) / self._extra_std
+        return torch.cat([embeddings, x.to(embeddings.dtype)], dim=1)
 
     def encode_maps(self, weight_maps: np.ndarray, gradient_maps: np.ndarray) -> torch.Tensor:
         """Public alias of ``_encode_maps`` (normalize + AE encode + concat)."""
@@ -369,8 +468,20 @@ class NAP2Predictor:
         interval: int,
         collector: SnapshotCollector,
         config: Dict,
-    ) -> None:
-        """Partially train a model, collecting snapshots at regular intervals."""
+        want_extra: bool = False,
+        hessian: bool = True,
+    ):
+        """Partially train a model, collecting snapshots at regular intervals.
+
+        With ``want_extra`` returns the per-snapshot extra features (list of
+        dicts with the keys in EXTRA_FEATURES), else ``None``.
+        Mirrors the NAPv2 collector (train_snapshots_nb201.py): F1-F4 on the
+        batch just stepped on, F3 with the base lr, F4 from the previous
+        snapshot's F2, L_E = sum of the window's mini-batch losses.
+        """
+        extra = [] if want_extra else None
+        losses = []
+        prev_lambda_h = None
         model.train()
         optimizer = torch.optim.SGD(
             model.parameters(),
@@ -416,6 +527,23 @@ class NAP2Predictor:
                 torch.mps.synchronize()
             collector.step()
             batch_count += 1
+            if extra is None:
+                continue
+            losses.append(loss.item())
+            if batch_count % interval == 0 and len(extra) < steps:
+                feats = {}
+                if hessian:
+                    feats = compute_sharpness_features(
+                        model, criterion, inputs, targets,
+                        learning_rate=config["lr"], prev_lambda_h=prev_lambda_h,
+                        snapshot_interval=interval)
+                    prev_lambda_h = feats["F2"]
+                window = losses[-interval:]
+                feats["L_E"] = float(sum(window))
+                feats["_loss_mean"] = feats["L_E"] / len(window)              # for L_CA
+                feats["_loss_sq"] = float(sum(v * v for v in window)) / len(window)
+                extra.append(feats)
+        return extra
 
     @torch.no_grad()
     def _encode_maps(

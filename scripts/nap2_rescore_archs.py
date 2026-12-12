@@ -38,7 +38,7 @@ from search.train_search import _LogitsFirstFromNB201, _LogitsOnly  # noqa: E402
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--archs', required=True, help='text file, one NB-201 arch string per line')
-    ap.add_argument('--dataset', required=True, choices=['cifar10', 'cifar100', 'ImageNet16-120'])
+    ap.add_argument('--dataset', required=True, choices=['cifar10', 'cifar100', 'ImageNet16-120', 'spherical_cifar100'])
     ap.add_argument('--data', default='', help='dataset root override (ImageNet16-120 npy dir)')
     ap.add_argument('--predictor', action='append', required=True,
                     help='name=model_dir (dir with ae/{weights,gradients} and lstm/); repeatable')
@@ -97,6 +97,11 @@ def main():
             embs = {k: z[k] for k in z.files}
         logging.info('resuming embeddings: %d archs', len(embs))
     pred_names = list(predictors)
+    # Predictors trained with extra per-step scalars (F1-F4 / L_E) need them
+    # computed during the shared partial training; plain ones ignore them.
+    need_extra = any(p._extra_features for p in predictors.values())
+    # L_E is free; only F1-F4 need the Hessian pass (which also runs out of memory on 60x60 inputs on 11 GB cards).
+    need_hessian = any(n not in ('L_E', 'L_CA') for p in predictors.values() for n in p._extra_features)
 
     def flush():
         tmp = args.out + '.tmp'
@@ -120,12 +125,17 @@ def main():
         model = model.to(device)
         try:
             first = next(iter(predictors.values()))
-            w_maps, g_maps = first.collect_maps(model, train_queue, steps=args.steps)
+            if need_extra:
+                w_maps, g_maps, extra = first.collect_maps(model, train_queue, steps=args.steps,
+                                                           return_extra=True, hessian=need_hessian)
+            else:
+                w_maps, g_maps = first.collect_maps(model, train_queue, steps=args.steps)
+                extra = None
             t_collect = time.time() - t0
             scores = {}
             emb_stack = []
             for name, pred in predictors.items():
-                emb = pred.encode_maps(w_maps, g_maps)
+                emb = pred.attach_extra(pred.encode_maps(w_maps, g_maps), extra)
                 emb_stack.append(emb.detach().cpu().numpy().astype(np.float32))
                 scores[name] = {str(k): float(pred._lstm.predict(emb[:k])) for k in range(1, args.steps + 1)}
             out[arch] = scores
