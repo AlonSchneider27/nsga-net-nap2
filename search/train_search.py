@@ -339,7 +339,7 @@ def main(genome, epochs, search_space='micro',
             finally:
                 torch.set_rng_state(rng_state)
 
-        # Learning-curve baselines (SoTL, SoTL-E, Early-Stop, LCE-m, LC-PFN):
+        # Learning-curve baselines (SoTL, SoTL-E, Early-Stop, LCE, LC-PFN):
         # one shared partial-training run at the same budget nap2 scores at,
         # on a throwaway copy so the real training below starts fresh.
         # Epoch-native cadence: the LC methods' signals come from the REAL
@@ -351,7 +351,10 @@ def main(genome, epochs, search_space='micro',
             try:
                 from fitness.trace import prefix_trace, run_partial_train
                 from nap2.predictor import DEFAULT_TRAINING_CONFIG
-                interval = DEFAULT_TRAINING_CONFIG['snapshot_interval']
+                # LC_SNAPSHOT_INTERVAL: mini-batches per snapshot for the LC baselines
+                # (e.g. 75 to match a 75-mb nap2 predictor's budget).
+                interval = int(os.environ.get('LC_SNAPSHOT_INTERVAL',
+                                              DEFAULT_TRAINING_CONFIG['snapshot_interval']))
                 multi = bool(nap2_steps_list)
                 budgets = sorted(set(nap2_steps_list)) if multi else [nap2_steps]
                 budget = budgets[-1] * interval
@@ -366,7 +369,8 @@ def main(genome, epochs, search_space='micro',
                     or (len(budgets) > 1 and need_final)
                 trace = run_partial_train(
                     score_model, train_queue, valid_queue, budget,
-                    need_val_curve=need_curve, need_final_val=need_final)
+                    need_val_curve=need_curve, need_final_val=need_final,
+                    training_config={'snapshot_interval': interval})
                 for scorer in trace_scorers:
                     values = {}
                     t0 = time.time()
