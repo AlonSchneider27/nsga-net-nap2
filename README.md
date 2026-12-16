@@ -65,10 +65,10 @@ The eight baselines the NAP2 paper compares against (Tables 4-6) are
 implemented in `fitness/`. Learning-curve methods (share one partial-training
 run at the `--nap2_steps` budget): **SoTL** (-sum of all minibatch train
 losses), **SoTL-E** (-sum over the most recent full epoch; falls back to SoTL
-below one epoch), **Early-Stop** (val acc at budget), **LCE-m** (Domhan 2015
+below one epoch), **Early-Stop** (val acc at budget), **LCE** (key `lce_m`; Domhan 2015
 parametric ensemble, ported from NASLib), and **LC-PFN** (pretrained
 transformer extrapolation, vendored `lcpfn` — needs >=5 snapshots, otherwise
-falls back to Early-Stop). Zero-cost proxies (score the untrained net from one
+no score). Zero-cost proxies (score the untrained net from one
 minibatch, budget-free): **SynFlow**, **GradNorm**, **SNIP**. Enable any
 subset per run with `--fitness`; scores appear as `arch N fitness: ...` log
 lines and per-method rank metrics land in `summary.json` under

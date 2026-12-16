@@ -107,7 +107,7 @@ body.hasfs .fsbar{display:block}
 <h1>nap2-guided GA: core metrics vs training budget</h1>
 <p class="sub" id="hdr"></p>
 <p class="expl">Each panel: nap2 with the in-dataset predictor, scored from the 31-step lookup tables, run through the same NSGA-II search (620 evaluations, objectives: score and FLOPs). x axis = nap2 budget in snapshots (one snapshot = 75 mini-batches of 256). Lines are the mean over search seeds, bands are ±1 standard deviation. Ground truth = NATS-Bench 200-epoch accuracy, seed-averaged.</p>
-<p class="expl">Toggles: <b>SoTL-E</b> overlays the strongest baseline at epoch budgets (epoch = 157 mb on CIFAR, 593 mb on IN16, placed at the equivalent snapshot count). <b>All baselines</b> adds SoTL, Early-stop, LCE-m, LC-PFN and the budget-free SynFlow / GradNorm / SNIP. With an overlay on, the y axis is zoomed to nap2's range and off-scale points are clipped. Each plot has zoom / pan / reset / save buttons in its top-right corner; <b>Reset</b> redraws a section at its default view.</p>
+<p class="expl">Toggles: <b>SoTL-E</b> overlays the strongest baseline at epoch budgets (epoch = 157 mb on CIFAR, 593 mb on IN16, placed at the equivalent snapshot count). <b>All baselines</b> adds SoTL, Early-stop, LCE, LC-PFN and the budget-free SynFlow / GradNorm / SNIP. With an overlay on, the y axis is zoomed to nap2's range and off-scale points are clipped. Each plot has zoom / pan / reset / save buttons in its top-right corner; <b>Reset</b> redraws a section at its default view.</p>
 <div class="bar" id="topbar"></div>
 <div class="fsbar"><button onclick="exitFs()">Exit full screen (Esc)</button></div>
 <h2>Summary</h2>
@@ -124,7 +124,7 @@ function summary(){let h='';D.metrics.forEach(([m,label])=>{h+=`<table><tr><th s
   h+=`<tr><td>${D.name[t]}</td>`+cells.map((v,i)=>`<td class="${i===bi?'best':''}">${fmt(v,m)}</td>`).join('')+`<td>${s.best==null?'—':fmt(s.best,m)}</td><td>${s.best_step==null?'—':s.best_step}</td></tr>`;});h+='</table>';});
  document.getElementById('summary').innerHTML=h;}
 function series(src,t,m,xs){const o=src[t][m];const mu=xs.map(k=>o[String(k)]?o[String(k)][0]:null),sd=xs.map(k=>o[String(k)]?o[String(k)][1]:null);return {mu,sd};}
-const BLABEL={sotl_e:'SoTL-E',sotl:'SoTL',early_stop:'Early-stop',lce_m:'LCE-m',lc_pfn:'LC-PFN',synflow:'SynFlow (budget-free)',grad_norm:'GradNorm (budget-free)',snip:'SNIP (budget-free)'};
+const BLABEL={sotl_e:'SoTL-E',sotl:'SoTL',early_stop:'Early-stop',lce_m:'LCE',lc_pfn:'LC-PFN',synflow:'SynFlow (budget-free)',grad_norm:'GradNorm (budget-free)',snip:'SNIP (budget-free)'};
 const BSTYLE={sotl_e:['#2c3e50','dash','square'],sotl:['#16a085','dash','diamond'],early_stop:['#8e44ad','dot','circle'],lce_m:['#7f6000','dashdot','triangle-up'],lc_pfn:['#d63384','longdash','cross'],synflow:['#7f8c8d','dot',null],grad_norm:['#b7950b','dot',null],snip:['#e67e22','dot',null]};
 function addBase(tr,t,m,meth){const o=(D.base[t]||{})[meth];if(!o)return;const [col,dash,sym]=BSTYLE[meth];const ser=o[m];const eps=Object.keys(ser).map(Number).sort((a,b)=>a-b);
  if(eps.length===1&&eps[0]===0){const v=ser['0'][0];if(v==null)return;tr.push({x:[1,31],y:[v,v],name:meth+' (budget-free)',mode:'lines',line:{color:col,dash:dash,width:2},hovertemplate:meth+': %{y:.3f}<extra></extra>'});return;}

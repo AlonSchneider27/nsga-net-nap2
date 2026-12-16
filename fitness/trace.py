@@ -1,7 +1,7 @@
 """Shared partial-training trace for the learning-curve fitness baselines.
 
 One short training run per candidate produces a TrainingTrace; every selected
-scorer (SoTL, SoTL-E, Early-Stop, LCE-m, LC-PFN) reads from it. The training
+scorer (SoTL, SoTL-E, Early-Stop, LCE, LC-PFN) reads from it. The training
 dynamics deliberately mirror nap2's ``NAP2Predictor._partial_train`` (same SGD
 config, same infinite reshuffle iterator, no grad clipping, no LR scheduler)
 so baseline scores and nap2's pred_acc see the same optimization trajectory at

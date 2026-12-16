@@ -1,4 +1,4 @@
-"""Tests for the LCE-m parametric ensemble (fitness/lce.py)."""
+"""Tests for the LCE parametric ensemble (fitness/lce.py)."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ def test_ranks_two_curves_correctly():
     assert high > low
 
 
-def test_mcmc_failure_hits_fallback(monkeypatch):
+def test_mcmc_failure_gives_no_score(monkeypatch):
     import fitness.lce as lce_mod
     np.random.seed(0)
 
@@ -58,6 +58,13 @@ def test_mcmc_failure_hits_fallback(monkeypatch):
 
     monkeypatch.setattr(lce_mod.ParametricEnsemble, 'mcmc', boom)
     scorer = FITNESS_SCORERS['lce_m'](target_epochs=20, mcmc_steps=20)
-    pred = scorer.score(make_trace([0.5] * 6))
+    assert np.isnan(scorer.score(make_trace([0.5] * 6)))
+
+
+def test_non_finite_prediction_hits_naslib_fallback(monkeypatch):
+    import fitness.lce as lce_mod
+    monkeypatch.setattr(lce_mod.ParametricEnsemble, 'mcmc', lambda self, y, N=300, var=0.0001: None)
+    monkeypatch.setattr(lce_mod.ParametricEnsemble, 'mcmc_sample_predict', lambda self, x: float('nan'))
+    scorer = FITNESS_SCORERS['lce_m'](target_epochs=20, mcmc_steps=20)
     # NASLib's default-guess-plus-jitter fallback on the [0,1] scale.
-    assert 0.85 <= pred < 0.87
+    assert 0.85 <= scorer.score(make_trace([0.5] * 6)) < 0.87

@@ -5,7 +5,7 @@ Output: <out>/<ds>.json = {arch_str: {"train_loss": [E], "val_acc": [E]}} (val_a
   c10  <- NATS 'cifar10-valid' run: train-loss + valid-accuracy (x-valid, the true validation split)
   c100 <- NATS 'cifar100':        train-loss + valtest-accuracy (per-epoch NATS only has x-valid+x-test combined)
   in16 <- NATS 'ImageNet16-120':  train-loss + valtest-accuracy
-These feed scripts/build_lc_tables.py (SoTL, SoTL-E, Early-Stop, LCE-m, LC-PFN tables at every epoch budget).
+These feed scripts/build_lc_tables.py (SoTL, SoTL-E, Early-Stop, LCE, LC-PFN tables at every epoch budget).
 
     .venv/bin/python scripts/build_nats_curves.py --api data/NATS-tss-v1_0-3ffb9-simple --epochs 20 --out data/nb201_nats_curves
 """
