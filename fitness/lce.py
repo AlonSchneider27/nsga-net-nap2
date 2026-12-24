@@ -1,9 +1,12 @@
-"""LCE-m: parametric learning-curve extrapolation (Domhan et al., IJCAI 2015).
+"""LCE: parametric learning-curve extrapolation (Domhan et al., IJCAI 2015).
+
+This is NASLib's ``lce`` (LCEPredictor), NOT its ``lce_m`` (LCEMPredictor, the
+Klein et al. variant), which is not implemented here. The method key stays
+``lce_m`` because stored logs and summaries use it; show it as "LCE".
 
 Port of NASLib's ``naslib/predictors/lce/`` (itself from
 github.com/automl/pylearningcurvepredictor, author Tobias Domhan), the code
-benchmarked in White et al. 2021 (arXiv:2104.01177) and the LCE-m baseline of
-the NAP2 paper. Kept verbatim: the pruned 4-family list, per-family MLE via
+benchmarked in White et al. 2021 (arXiv:2104.01177). Kept verbatim: the pruned 4-family list, per-family MLE via
 L-BFGS-B on the Gaussian NLL (all-ones init, trailing parameter = sigma),
 equal-weight ensemble, random-walk Metropolis (N=300 for NB201, proposal
 scale 1e-4, monotonicity accept filter), posterior-mean prediction, and the
@@ -161,7 +164,7 @@ class ParametricEnsemble:
 
 
 @register_fitness('lce_m')
-class LCEMScorer:
+class LCEScorer:
     """Extrapolates the per-snapshot val-acc curve to the target horizon."""
     needs_val_curve = True
     needs_final_val = False
@@ -181,8 +184,9 @@ class LCEMScorer:
             ensemble.mcmc(y, N=self.mcmc_steps)
             prediction = float(np.squeeze(ensemble.mcmc_sample_predict(x_target)))
         except Exception:
-            logging.exception('lce_m: MCMC failed, using fallback')
-            prediction = float('nan')
+            # Not part of NASLib's fallback below: a crashed fit has no score.
+            logging.exception('lce: MCMC failed, no score')
+            return float('nan')
         if not np.isfinite(prediction):
             # NASLib's fallback (85.0 + U(0,1) on the 0-100 scale): a constant
             # default guess with jitter purely to break rank ties.

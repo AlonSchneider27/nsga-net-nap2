@@ -54,10 +54,10 @@ def test_extrapolation_at_least_tracks_curve_level():
     assert high > low
 
 
-def test_below_min_observations_falls_back_to_early_stop(tmp_path):
+def test_below_min_observations_gives_no_score(tmp_path):
     fake = tmp_path / 'fake.pt'
     fake.write_bytes(b'x')
-    # 4 observations < 5: must return the last val acc without touching the model.
+    # 4 observations < 5: no score (NaN), without touching the model.
     scorer = FITNESS_SCORERS['lc_pfn'](ckpt_path=str(fake), target_epochs=20)
     pred = scorer.score(make_trace([0.2, 0.3, 0.35, 0.4]))
-    assert pred == 0.4
+    assert np.isnan(pred)

@@ -2,8 +2,7 @@
 
 The pretrained transformer extrapolates a monotone-increasing val-acc curve in
 [0,1]. It needs >=5 observations to be reliable (per the NAP2 paper's
-protocol); below that, or on a NaN prediction, the score falls back to the
-last observed val acc (the Early-Stop score).
+protocol); below that, or on a NaN prediction, there is no score (NaN).
 """
 
 import logging
@@ -43,9 +42,9 @@ class LCPFNScorer:
         curve = trace.val_acc_curve
         k = len(curve)
         if k < MIN_OBSERVATIONS:
-            logging.warning('lc_pfn: only %d observations (<%d), falling back '
-                            'to early-stop score', k, MIN_OBSERVATIONS)
-            return float(curve[-1])
+            logging.warning('lc_pfn: only %d observations (<%d), no score',
+                            k, MIN_OBSERVATIONS)
+            return float('nan')
 
         x_target = float(max(round(self.target_epochs * trace.epoch_len
                                    / trace.snapshot_interval), k + 1))
@@ -65,7 +64,6 @@ class LCPFNScorer:
         ).item()
 
         if prediction != prediction:   # NaN
-            logging.warning('lc_pfn: NaN prediction, falling back to '
-                            'early-stop score')
-            return float(curve[-1])
+            logging.warning('lc_pfn: NaN prediction, no score')
+            return float('nan')
         return float(prediction)
